@@ -44,10 +44,6 @@ pub struct Meter {
     pub muted: AtomicBool,
     /// Last stream error, if any.
     pub error: Mutex<Option<String>>,
-    /// Brief dropouts (buffer over/underruns) so far. On macOS these are
-    /// reported whenever the device's audio processing was late, e.g. when
-    /// the computer was busy or woke from sleep: worth a note, not an error.
-    pub glitches: AtomicU32,
 }
 
 impl Meter {
