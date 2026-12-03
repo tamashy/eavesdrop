@@ -53,6 +53,10 @@ pub struct Config {
     pub about: String,
     /// Fires on SIGINT (only relevant if raw mode didn't catch Ctrl+C).
     pub stop: mpsc::Receiver<()>,
+    /// Shown on the Record view at the start (e.g. recovered recordings).
+    pub notes: Vec<String>,
+    /// Interrupted recordings being recovered in the background.
+    pub recovering: Vec<Saving>,
 }
 
 struct Channel {
@@ -343,6 +347,13 @@ impl App {
         {
             self.stop_and_save();
         }
+        if self.live.as_ref().is_some_and(|l| l.take.status.full()) {
+            self.stop_and_save();
+            self.notes.push((
+                Tone::Warn,
+                "⚠ Stopped: the WAV file reached its 4 GB limit (~6 h). Use --format opus for longer recordings.".into(),
+            ));
+        }
         self.poll_saving();
         self.library.recording = self.state() == Some(State::Recording);
     }
@@ -461,8 +472,21 @@ pub fn run(cfg: Config) -> Result<Vec<Saving>> {
         start_now,
         about,
         stop,
+        notes,
+        recovering,
     } = cfg;
     let mut app = App::new(recorder, limit, about)?;
+    app.notes = notes.into_iter().map(|n| (Tone::Ok, n)).collect();
+    if !recovering.is_empty() {
+        app.notes.push((
+            Tone::Warn,
+            format!(
+                "… Recovering {} unfinished recording(s) from an older version",
+                recovering.len()
+            ),
+        ));
+    }
+    app.saving = recovering;
     if start_now {
         app.toggle_recording();
     }
@@ -627,6 +651,17 @@ fn draw_record(f: &mut Frame, area: Rect, app: &App) {
     // Warnings look at how long the devices have been open, so problems show up
     // while still in the ready state, before anything is recorded.
     let mut warnings = collect_warnings(clock.origin().elapsed(), system, mic);
+    if let Some(e) = live.take.status.error() {
+        warnings.insert(
+            0,
+            (
+                Tone::Err,
+                format!(
+                    "✗ Writing the recording failed: {e}. The audio up to that point will be saved."
+                ),
+            ),
+        );
+    }
     warnings.extend(app.notes.iter().cloned());
 
     let [header, system_area, mic_area, info, warn_area, footer] = Layout::vertical([
@@ -672,10 +707,7 @@ fn draw_record(f: &mut Frame, area: Rect, app: &App) {
     draw_channel(f, mic_area, "Microphone", mic);
 
     // ---- info --------------------------------------------------------------
-    let bytes = system.meter.bytes.load(Ordering::Relaxed)
-        + mic
-            .map(|m| m.meter.bytes.load(Ordering::Relaxed))
-            .unwrap_or(0);
+    let bytes = live.take.status.bytes.load(Ordering::Relaxed);
     let output = live.take.output_path();
     let info_text = vec![
         Line::from(vec![
@@ -688,9 +720,8 @@ fn draw_record(f: &mut Frame, area: Rect, app: &App) {
             Span::raw(short_path(&output, info.width.saturating_sub(13) as usize)),
         ]),
         Line::from(vec![
-            Span::raw("Recorded   ").subtle(),
+            Span::raw("Size       ").subtle(),
             Span::raw(fmt_bytes(bytes)),
-            Span::raw(" (raw tracks)").subtle(),
         ]),
         match app.about.lines().next() {
             Some(first) => Line::from(vec![

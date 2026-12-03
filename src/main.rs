@@ -15,25 +15,24 @@ mod input;
 mod library;
 mod meta;
 mod meter;
+mod mixer;
 mod opus;
 mod player;
 mod record;
+mod recover;
+mod sink;
 mod theme;
 mod ui;
 
-use clock::Clock;
-
 use std::{
-    fs::File,
-    io::{BufReader, IsTerminal},
+    io::IsTerminal,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
-    thread::JoinHandle,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Live status of one track, shared between the audio threads and the UI.
@@ -41,8 +40,6 @@ use std::{
 pub struct Meter {
     /// Peak level (f32 bits) since the UI last read it.
     peak: AtomicU32,
-    /// Bytes written to the track file so far.
-    pub bytes: AtomicU64,
     /// When set, silence is written instead of the input (mic mute).
     pub muted: AtomicBool,
     /// Last stream error, if any.
@@ -66,8 +63,8 @@ impl Meter {
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use cpal::{
-    Device, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, SupportedStreamConfig,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
+    Device, Host, SupportedStreamConfig,
+    traits::{DeviceTrait, HostTrait},
 };
 
 #[derive(Parser, Debug)]
@@ -160,17 +157,12 @@ fn recordings_dir(opt: &Opt, cfg: &config::Config) -> Result<PathBuf> {
 }
 
 /// Simple one-line progress for non-interactive use (piped output, --no-tui).
-fn plain_progress(
-    clock: &Clock,
-    limit: Option<Duration>,
-    stop: &mpsc::Receiver<()>,
-    system: &Meter,
-    mic: Option<&Meter>,
-) {
+fn plain_progress(take: &record::Take, limit: Option<Duration>, stop: &mpsc::Receiver<()>) {
     use std::io::Write;
     println!("● Recording… press Ctrl+C to stop");
+    let mut error_shown = false;
     loop {
-        let t = clock.recorded();
+        let t = take.clock.recorded();
         let db = |p: f32| {
             if p > 0.0 {
                 format!("{:>4.0} dB", 20.0 * p.log10())
@@ -179,13 +171,26 @@ fn plain_progress(
             }
         };
         print!(
-            "\r  {}  system {}  mic {} ",
+            "\r  {}  {:>9}  system {}  mic {} ",
             ui::fmt_duration(t),
-            db(system.take_peak()),
-            mic.map(|m| db(m.take_peak()))
+            ui::fmt_bytes(take.status.bytes.load(Ordering::Relaxed)),
+            db(take.system.take_peak()),
+            take.mic
+                .as_ref()
+                .map(|m| db(m.take_peak()))
                 .unwrap_or_else(|| "  off  ".into())
         );
         std::io::stdout().flush().ok();
+        if let Some(e) = take.status.error()
+            && !error_shown
+        {
+            eprintln!("\n✗ Writing the recording failed: {e}");
+            error_shown = true;
+        }
+        if take.status.full() {
+            eprintln!("\n⚠ The WAV file is nearly at its 4 GB limit, stopping.");
+            break;
+        }
         if limit.is_some_and(|l| t >= l) {
             break;
         }
@@ -241,7 +246,13 @@ fn run() -> Result<()> {
     }
 
     match &opt.cmd {
-        Some(Cmd::Recordings) => return browser::print_list(&recordings_dir(&opt, &cfg)?),
+        Some(Cmd::Recordings) => {
+            let dir = recordings_dir(&opt, &cfg)?;
+            for msg in recover::finish_interrupted(&dir) {
+                eprintln!("{msg}");
+            }
+            return browser::print_list(&dir);
+        }
         Some(Cmd::Play { file }) => {
             if !std::io::stdout().is_terminal() {
                 bail!("`eavesdrop play` needs a terminal (use `eavesdrop recordings` to list)");
@@ -254,9 +265,14 @@ fn run() -> Result<()> {
                         bail!("no such file: {}", f.display());
                     }
                     let dir = f.parent().map(Path::to_path_buf).unwrap_or_default();
+                    recover::finish_interrupted(&dir);
                     browser::run(dir, Some(f))
                 }
-                None => browser::run(recordings_dir(&opt, &cfg)?, None),
+                None => {
+                    let dir = recordings_dir(&opt, &cfg)?;
+                    recover::finish_interrupted(&dir);
+                    browser::run(dir, None)
+                }
             };
         }
         None => {}
@@ -265,6 +281,14 @@ fn run() -> Result<()> {
     let out_dir = recordings_dir(&opt, &cfg)?;
     std::fs::create_dir_all(&out_dir)
         .with_context(|| format!("cannot create {}", out_dir.display()))?;
+    let format = opt.format.or(cfg.format).unwrap_or_default();
+
+    // Recordings an earlier run couldn't finish (crash, killed, older version).
+    let recovered = recover::finish_interrupted(&out_dir);
+    let recovering: Vec<record::Saving> = recover::legacy_dirs(&out_dir)
+        .into_iter()
+        .map(|d| recover::convert_legacy(d, out_dir.clone(), format, opt.mic_gain))
+        .collect();
 
     // ---- pick devices ----------------------------------------------------
     let (sys_dev, sys_cfg) = loopback_device(&host, opt.system.as_deref())?;
@@ -304,7 +328,7 @@ fn run() -> Result<()> {
         out_dir,
         mic_gain: opt.mic_gain,
         keep_tracks: opt.keep_tracks,
-        format: opt.format.or(cfg.format).unwrap_or_default(),
+        format,
     };
 
     let (stop_tx, stop_rx) = mpsc::channel();
@@ -321,6 +345,8 @@ fn run() -> Result<()> {
             start_now: opt.now,
             about: opt.about.clone().unwrap_or_default(),
             stop: stop_rx,
+            notes: recovered,
+            recovering,
         })?;
         if !pending.is_empty() {
             println!("■ Saving…");
@@ -336,20 +362,30 @@ fn run() -> Result<()> {
     }
 
     // Plain mode: one recording, starts immediately.
+    for msg in &recovered {
+        println!("{msg}");
+    }
+    if !recovering.is_empty() {
+        println!(
+            "… Recovering {} unfinished recording(s) in the background",
+            recovering.len()
+        );
+    }
     let take = recorder.new_take()?;
     take.clock.resume();
-    plain_progress(
-        &take.clock,
-        limit,
-        &stop_rx,
-        &take.system,
-        take.mic.as_deref(),
-    );
+    plain_progress(&take, limit, &stop_rx);
     println!(
         "■ Stopping… ({} recorded)",
         ui::fmt_duration(take.clock.recorded())
     );
-    report(take.stop(opt.about.clone().unwrap_or_default()))
+    let mut result = report(take.stop(opt.about.clone().unwrap_or_default()));
+    for saving in recovering {
+        if let Err(e) = report(saving) {
+            eprintln!("✗ {e:#}");
+            result = result.and(Err(e));
+        }
+    }
+    result
 }
 
 /// Waits for a take to be saved and prints the result.
@@ -410,8 +446,7 @@ fn matches(d: &Device, query: &str) -> bool {
 
 fn find_device(host: &Host, query: &str, filter: impl Fn(&Device) -> bool) -> Result<Device> {
     host.devices()?
-        .filter(|d| filter(d) && matches(d, query))
-        .next()
+        .find(|d| filter(d) && matches(d, query))
         .ok_or_else(|| anyhow!("no device matching \"{query}\" (see --list)"))
 }
 
@@ -506,339 +541,4 @@ fn list_devices(host: &Host) -> Result<()> {
         );
     }
     Ok(())
-}
-
-// ===========================================================================
-// Recording one track
-// ===========================================================================
-
-struct Track {
-    stream: Stream,
-    writer: JoinHandle<Result<f32>>,
-}
-
-impl Track {
-    /// Stops the stream; the returned writer finishes the file and yields the peak level.
-    fn stop(self) -> JoinHandle<Result<f32>> {
-        drop(self.stream);
-        self.writer
-    }
-}
-
-fn start_track(
-    dev: &Device,
-    cfg: SupportedStreamConfig,
-    path: &Path,
-    clock: Arc<Clock>,
-    meter: Arc<Meter>,
-) -> Result<Track> {
-    let channels = cfg.channels();
-    let rate = cfg.sample_rate();
-    let (tx, rx) = mpsc::channel::<(Instant, Vec<f32>)>();
-
-    let spec = hound::WavSpec {
-        channels,
-        sample_rate: rate,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
-    let mut wav = hound::WavWriter::create(path, spec)?;
-
-    // Writer thread: writes samples and inserts silence for gaps, so the track
-    // stays aligned with wall-clock time (loopback delivers nothing while silent
-    // on some platforms, e.g. Windows).
-    let m = meter.clone();
-    let writer = std::thread::spawn(move || -> Result<f32> {
-        let meter = m;
-        let ch = channels as usize;
-        let mut written: u64 = 0; // frames
-        let mut peak = 0f32;
-        let tolerance = (rate / 5) as u64; // 200 ms
-        for (at, chunk) in rx {
-            // Meters stay live even when not recording (ready / paused).
-            let chunk_peak = chunk.iter().fold(0f32, |a, s| a.max(s.abs()));
-            meter.record_peak(chunk_peak);
-            // Position in the recording; None = captured before start or while paused.
-            let Some(pos) = clock.position(at) else {
-                continue;
-            };
-            let frames = (chunk.len() / ch) as u64;
-            let expected_end = (pos.as_secs_f64() * rate as f64) as u64;
-            let expected_start = expected_end.saturating_sub(frames);
-            if expected_start > written + tolerance {
-                for _ in 0..(expected_start - written) * ch as u64 {
-                    wav.write_sample(0f32)?;
-                }
-                written = expected_start;
-            }
-            if meter.muted.load(Ordering::Relaxed) {
-                for _ in 0..chunk.len() {
-                    wav.write_sample(0f32)?;
-                }
-            } else {
-                peak = peak.max(chunk_peak);
-                for s in chunk {
-                    wav.write_sample(s)?;
-                }
-            }
-            written += frames;
-            meter
-                .bytes
-                .store(written * ch as u64 * 4, Ordering::Relaxed);
-        }
-        // Nothing captured at the end (e.g. nothing playing): pad with silence so
-        // the track is as long as the recorded time.
-        if clock.started() {
-            let expected = (clock.recorded().as_secs_f64() * rate as f64) as u64;
-            if expected > written + tolerance {
-                for _ in 0..(expected - written) * ch as u64 {
-                    wav.write_sample(0f32)?;
-                }
-            }
-        }
-        wav.finalize()?;
-        Ok(peak)
-    });
-
-    // Report errors through the meter (printing would garble the TUI).
-    let err_fn = move |e: cpal::Error| {
-        if let Ok(mut slot) = meter.error.lock() {
-            *slot = Some(e.to_string());
-        }
-    };
-    let stream_cfg = cfg.config();
-    let stream = match cfg.sample_format() {
-        SampleFormat::F32 => build::<f32>(dev, stream_cfg, tx, err_fn)?,
-        SampleFormat::I16 => build::<i16>(dev, stream_cfg, tx, err_fn)?,
-        SampleFormat::I32 => build::<i32>(dev, stream_cfg, tx, err_fn)?,
-        SampleFormat::U16 => build::<u16>(dev, stream_cfg, tx, err_fn)?,
-        SampleFormat::I8 => build::<i8>(dev, stream_cfg, tx, err_fn)?,
-        SampleFormat::U8 => build::<u8>(dev, stream_cfg, tx, err_fn)?,
-        SampleFormat::F64 => build::<f64>(dev, stream_cfg, tx, err_fn)?,
-        f => bail!("unsupported sample format {f}"),
-    };
-    stream.play()?;
-    Ok(Track { stream, writer })
-}
-
-fn build<T>(
-    dev: &Device,
-    cfg: cpal::StreamConfig,
-    tx: mpsc::Sender<(Instant, Vec<f32>)>,
-    err_fn: impl FnMut(cpal::Error) + Send + 'static,
-) -> Result<Stream>
-where
-    T: SizedSample,
-    f32: FromSample<T>,
-{
-    Ok(dev.build_input_stream::<T, _, _>(
-        cfg,
-        move |data: &[T], _| {
-            let buf: Vec<f32> = data.iter().map(|&s| f32::from_sample(s)).collect();
-            let _ = tx.send((Instant::now(), buf));
-        },
-        err_fn,
-        None,
-    )?)
-}
-
-// ===========================================================================
-// Mixdown: system + mic → one mono Opus / stereo 16-bit WAV (streaming, low memory)
-// ===========================================================================
-
-/// Streams a WAV file as stereo frames, resampled to `out_rate` (linear interp).
-struct Source {
-    samples: hound::WavIntoSamples<BufReader<File>, f32>,
-    channels: usize,
-    step: f64,
-    pos: f64,
-    cur: [f32; 2],
-    next: Option<[f32; 2]>,
-    empty: bool,
-}
-
-impl Source {
-    fn open(path: &Path, out_rate: u32) -> Result<Self> {
-        let reader = hound::WavReader::open(path)?;
-        let spec = reader.spec();
-        let mut s = Source {
-            samples: reader.into_samples(),
-            channels: spec.channels as usize,
-            step: spec.sample_rate as f64 / out_rate as f64,
-            pos: 0.0,
-            cur: [0.0; 2],
-            next: None,
-            empty: false,
-        };
-        match s.read_frame() {
-            Some(f) => s.cur = f,
-            None => s.empty = true,
-        }
-        s.next = s.read_frame();
-        Ok(s)
-    }
-
-    fn read_frame(&mut self) -> Option<[f32; 2]> {
-        let mut f = [0f32; 2];
-        for c in 0..self.channels {
-            let v = self.samples.next()?.ok()?;
-            if c < 2 {
-                f[c] = v;
-            }
-        }
-        if self.channels == 1 {
-            f[1] = f[0];
-        }
-        Some(f)
-    }
-
-    fn next_frame(&mut self) -> Option<[f32; 2]> {
-        if self.empty {
-            return None;
-        }
-        while self.pos >= 1.0 {
-            self.pos -= 1.0;
-            self.cur = self.next?;
-            self.next = self.read_frame();
-        }
-        let n = self.next.unwrap_or(self.cur);
-        let t = self.pos as f32;
-        self.pos += self.step;
-        Some([
-            self.cur[0] + (n[0] - self.cur[0]) * t,
-            self.cur[1] + (n[1] - self.cur[1]) * t,
-        ])
-    }
-}
-
-/// The mixed recording being written.
-enum Sink {
-    Wav(hound::WavWriter<std::io::BufWriter<File>>),
-    Opus(Box<opus::Writer>),
-}
-
-impl Sink {
-    fn create(path: &Path, format: config::Format, rate: u32) -> Result<Self> {
-        Ok(match format {
-            config::Format::Wav => Sink::Wav(hound::WavWriter::create(
-                path,
-                hound::WavSpec {
-                    channels: 2,
-                    sample_rate: rate,
-                    bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
-                },
-            )?),
-            config::Format::Opus => Sink::Opus(Box::new(opus::Writer::create(path)?)),
-        })
-    }
-
-    /// Output sample rate: the system track's for WAV, Opus's own otherwise.
-    fn rate(format: config::Format, system_rate: u32) -> u32 {
-        match format {
-            config::Format::Wav => system_rate,
-            config::Format::Opus => opus::RATE,
-        }
-    }
-
-    fn write(&mut self, f: [f32; 2]) -> Result<()> {
-        match self {
-            Sink::Wav(w) => {
-                for x in f {
-                    w.write_sample((x * i16::MAX as f32) as i16)?;
-                }
-            }
-            // Calls don't need stereo: mono halves the bitrate needed for the same quality.
-            Sink::Opus(w) => w.write((f[0] + f[1]) * 0.5)?,
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Result<()> {
-        match self {
-            Sink::Wav(w) => w.finalize()?,
-            Sink::Opus(w) => w.finish()?,
-        }
-        Ok(())
-    }
-}
-
-fn mixdown(
-    system: &Path,
-    mic: Option<&Path>,
-    mic_gain: f32,
-    out: &Path,
-    format: config::Format,
-) -> Result<()> {
-    let out_rate = Sink::rate(format, hound::WavReader::open(system)?.spec().sample_rate);
-    let mut a = Source::open(system, out_rate)?;
-    let mut b = match mic {
-        Some(p) => Some(Source::open(p, out_rate)?),
-        None => None,
-    };
-    let mut sink = Sink::create(out, format, out_rate)?;
-    loop {
-        let fa = a.next_frame();
-        let fb = b.as_mut().and_then(|s| s.next_frame());
-        if fa.is_none() && fb.is_none() {
-            break;
-        }
-        let fa = fa.unwrap_or([0.0; 2]);
-        let fb = fb.unwrap_or([0.0; 2]);
-        let mut frame = [0f32; 2];
-        for c in 0..2 {
-            let x = fa[c] + fb[c] * mic_gain;
-            let x = if x.abs() > 0.9 {
-                x.signum() * (0.9 + (x.abs() - 0.9).tanh() * 0.1)
-            } else {
-                x
-            };
-            frame[c] = x.clamp(-1.0, 1.0);
-        }
-        sink.write(frame)?;
-    }
-    sink.finish()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mixdown_to_opus_keeps_length() {
-        let dir = std::env::temp_dir().join(format!("eavesdrop-mix-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // 2 s of stereo float at 44.1 kHz (resampled to 48 kHz for Opus) + 1 s mono mic.
-        let track = |name: &str, channels: u16, rate: u32, secs: u32| {
-            let path = dir.join(name);
-            let spec = hound::WavSpec {
-                channels,
-                sample_rate: rate,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            };
-            let mut w = hound::WavWriter::create(&path, spec).unwrap();
-            for i in 0..rate * secs * channels as u32 {
-                w.write_sample((i as f32 * 0.01).sin() * 0.3).unwrap();
-            }
-            w.finalize().unwrap();
-            path
-        };
-        let system = track("system.wav", 2, 44_100, 2);
-        let mic = track("mic.wav", 1, 16_000, 1);
-
-        let out = dir.join("mix.opus");
-        mixdown(&system, Some(&mic), 1.0, &out, config::Format::Opus).unwrap();
-        let d = opus::duration(&out).unwrap().as_secs_f64();
-        assert!((d - 2.0).abs() < 0.001, "duration {d}");
-
-        let wav = dir.join("mix.wav");
-        mixdown(&system, Some(&mic), 1.0, &wav, config::Format::Wav).unwrap();
-        let spec = hound::WavReader::open(&wav).unwrap().spec();
-        assert_eq!((spec.channels, spec.sample_rate), (2, 44_100));
-        assert!(
-            std::fs::metadata(&out).unwrap().len() * 20 < std::fs::metadata(&wav).unwrap().len()
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
 }
