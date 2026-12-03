@@ -266,9 +266,17 @@ fn open_stream(
     meter: Arc<Meter>,
 ) -> Result<Stream> {
     // Report errors through the meter (printing would garble the TUI).
-    let err_fn = move |e: cpal::Error| {
-        if let Ok(mut slot) = meter.error.lock() {
-            *slot = Some(e.to_string());
+    let err_fn = move |e: cpal::Error| match e.kind() {
+        // Not failures: the stream keeps going. Xrun is reported on macOS when
+        // the device's processing ran late (computer busy, wake from sleep), and
+        // on Windows whenever a buffer is discontinuous, which loopback does each
+        // time sound resumes after silence. Gaps are filled by wall-clock time
+        // (see `Writer::chunk`), so the tracks stay in sync; nothing to show.
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied => {}
+        _ => {
+            if let Ok(mut slot) = meter.error.lock() {
+                *slot = Some(e.to_string());
+            }
         }
     };
     let (dev, cfg) = (&input.dev, input.cfg.config());

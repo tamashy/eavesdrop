@@ -177,6 +177,10 @@ running eavesdrop is still recording is left alone.
 If writing fails while recording (e.g. the disk is full), the app shows the error and keeps
 everything recorded up to that point.
 
+Buffer underruns/overruns reported by the audio system (the computer was busy, it woke from
+sleep, or on Windows simply sound resuming after silence) are not shown: the recording goes on
+and stays in sync, gaps are filled with silence.
+
 Versions before 0.4 recorded raw tracks into a hidden `.tmp-…` folder and converted them after
 stopping; for very long calls that could take long or fail. If such a folder is left in the
 recordings folder, eavesdrop converts it into a recording in the background when it starts.
