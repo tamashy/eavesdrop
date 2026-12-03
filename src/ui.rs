@@ -40,6 +40,8 @@ const SILENT_WARN_AFTER: Duration = Duration::from_secs(15);
 const PEAK_HOLD: Duration = Duration::from_millis(1500);
 /// "CLIP" stays visible this long after a sample hit full scale.
 const CLIP_SHOW: Duration = Duration::from_secs(3);
+/// A dropout note stays visible this long.
+const GLITCH_SHOW: Duration = Duration::from_secs(10);
 /// Peak at or above this counts as clipping (-0.1 dBFS).
 const CLIP: f32 = 0.9886;
 
@@ -69,6 +71,11 @@ struct Channel {
     clipped_at: Option<Instant>,
     hist: VecDeque<u64>,
     last_sound: Option<Instant>,
+    /// Dropouts already looked at.
+    glitches_seen: u32,
+    /// Dropouts while recording this take, and when the last one was.
+    glitches: u32,
+    glitch_at: Option<Instant>,
 }
 
 impl Channel {
@@ -82,10 +89,22 @@ impl Channel {
             clipped_at: None,
             hist: VecDeque::with_capacity(HISTORY),
             last_sound: None,
+            glitches_seen: 0,
+            glitches: 0,
+            glitch_at: None,
         }
     }
 
-    fn tick(&mut self, now: Instant) {
+    fn tick(&mut self, now: Instant, recording: bool) {
+        // Dropouts only matter while recording; while idle they are ignored.
+        let g = self.meter.glitches.load(Ordering::Relaxed);
+        if g > self.glitches_seen {
+            if recording {
+                self.glitches += g - self.glitches_seen;
+                self.glitch_at = Some(now);
+            }
+            self.glitches_seen = g;
+        }
         let p = self.meter.take_peak();
         // Fast attack, smooth release so the meter is readable.
         self.level = p.max(self.level * 0.75);
@@ -337,9 +356,10 @@ impl App {
 
     fn tick(&mut self, now: Instant) {
         if let Some(live) = self.live.as_mut() {
-            live.system.tick(now);
+            let recording = live.take.clock.state() == State::Recording;
+            live.system.tick(now, recording);
             if let Some(m) = live.mic.as_mut() {
-                m.tick(now);
+                m.tick(now, recording);
             }
         }
         if let (Some(limit), Some(live)) = (self.limit, &self.live)
@@ -889,6 +909,15 @@ fn collect_warnings(
         let Some(ch) = ch else { continue };
         if let Some(e) = ch.meter.error.lock().ok().and_then(|e| e.clone()) {
             w.push((Tone::Err, format!("✗ {label}: {e}")));
+        }
+        if ch.glitch_at.is_some_and(|t| t.elapsed() < GLITCH_SHOW) {
+            w.push((
+                Tone::Warn,
+                format!(
+                    "⚠ {label}: brief dropout, the computer was busy ({} in this recording)",
+                    ch.glitches
+                ),
+            ));
         }
     }
     let silent_for = match system.last_sound {

@@ -266,9 +266,17 @@ fn open_stream(
     meter: Arc<Meter>,
 ) -> Result<Stream> {
     // Report errors through the meter (printing would garble the TUI).
-    let err_fn = move |e: cpal::Error| {
-        if let Ok(mut slot) = meter.error.lock() {
-            *slot = Some(e.to_string());
+    let err_fn = move |e: cpal::Error| match e.kind() {
+        // The stream keeps going; at most a few ms of audio are lost.
+        cpal::ErrorKind::Xrun => {
+            meter.glitches.fetch_add(1, Ordering::Relaxed);
+        }
+        // Informational only.
+        cpal::ErrorKind::RealtimeDenied => {}
+        _ => {
+            if let Ok(mut slot) = meter.error.lock() {
+                *slot = Some(e.to_string());
+            }
         }
     };
     let (dev, cfg) = (&input.dev, input.cfg.config());

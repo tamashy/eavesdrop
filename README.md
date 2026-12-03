@@ -177,6 +177,10 @@ running eavesdrop is still recording is left alone.
 If writing fails while recording (e.g. the disk is full), the app shows the error and keeps
 everything recorded up to that point.
 
+"Brief dropout" means the audio system was late delivering a buffer (the computer was busy,
+or woke from sleep), so a few milliseconds may be missing; recording goes on and stays in sync.
+It is only shown while recording, for a few seconds.
+
 Versions before 0.4 recorded raw tracks into a hidden `.tmp-…` folder and converted them after
 stopping; for very long calls that could take long or fail. If such a folder is left in the
 recordings folder, eavesdrop converts it into a recording in the background when it starts.
