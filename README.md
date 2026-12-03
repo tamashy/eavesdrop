@@ -58,7 +58,7 @@ eavesdrop --mic "AirPods"        # choose microphone (substring of name/id)
 eavesdrop --system "Headphones"  # choose output device to capture
 eavesdrop --no-mic               # only system audio, no microphone
 eavesdrop --format wav           # save uncompressed WAV instead of Opus
-eavesdrop --keep-tracks          # also keep separate system/mic WAVs
+eavesdrop --keep-tracks          # also keep separate system/mic tracks
 eavesdrop --minutes 60           # auto-stop after 60 min of recorded time
 eavesdrop -o ~/Desktop           # output folder
 eavesdrop --config ./my.toml     # use another config file
@@ -96,8 +96,9 @@ time, size so far, and warnings (e.g. no system audio → permission hint).
 | `t`                      | next color theme |
 | `q` / `Esc` / `Ctrl+C`   | quit (saves the current recording first, if one was started) |
 
-Saving happens in the background. When it's done, the new file shows up in Recordings, already
-selected: press Tab, then Enter, to listen to it. `--minutes` stops & saves the same way.
+The recording is encoded while you record, so saving is instant however long the call was.
+The new file shows up in Recordings, already selected: press Tab, then Enter, to listen to it.
+`--minutes` stops & saves the same way.
 
 ### ♫ Recordings
 
@@ -159,9 +160,26 @@ what Zoom, Teams, Meet and WebRTC use for calls; `.opus` files play in VLC, brow
 most modern players.
 
 For lossless files, set `format = "wav"` in the config or pass `--format wav`. The app lists and
-plays both kinds. The separate tracks from `--keep-tracks` are always raw WAV.
+plays both kinds. The separate tracks from `--keep-tracks` use the same format. A WAV file can't
+be larger than 4 GB (~6 hours at 48 kHz stereo), so a WAV recording stops and saves itself
+shortly before that; Opus has no such limit.
 
 Paused time is cut out of the file (not filled with silence); system audio and mic stay in sync.
+
+### If something goes wrong
+
+The recording is written to disk as it happens: `eavesdrop_<date>.opus.part` while recording,
+renamed to `.opus` when you stop. If eavesdrop doesn't get to finish it (crash, killed, terminal
+closed, power loss), at most the last few seconds are lost. The next time you start eavesdrop
+it completes the `.part` file and it shows up in Recordings as usual. A `.part` file that another
+running eavesdrop is still recording is left alone.
+
+If writing fails while recording (e.g. the disk is full), the app shows the error and keeps
+everything recorded up to that point.
+
+Versions before 0.4 recorded raw tracks into a hidden `.tmp-…` folder and converted them after
+stopping; for very long calls that could take long or fail. If such a folder is left in the
+recordings folder, eavesdrop converts it into a recording in the background when it starts.
 
 ## Config
 

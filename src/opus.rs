@@ -5,13 +5,13 @@
 //! per RFC 7845), so they decode to exactly the samples that were written.
 
 use std::{
-    fs::File,
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom},
+    fs::{File, OpenOptions},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use opus_pure::{
     Application, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader, OggOpusWriter, OggPacket,
     OpusDecoder, OpusEncoder, OpusHead,
@@ -22,6 +22,8 @@ pub const RATE: u32 = 48_000;
 /// Samples per packet (20 ms).
 const FRAME: usize = 960;
 const BITRATE: i32 = 32_000;
+/// Ogg page size the writer aims for (what `opusenc` uses).
+const PAGE_TARGET: usize = 4096;
 /// Decoded and discarded before a seek target so the decoder has converged
 /// (80 ms, as RFC 7845 §4.6 recommends).
 const PRE_ROLL: u64 = 3840;
@@ -37,9 +39,12 @@ pub fn is_opus(path: &Path) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Streams mono 48 kHz samples into an `.opus` file.
-pub struct Writer {
+///
+/// Complete Ogg pages (about one per second) reach the output as they fill, so
+/// a file cut off by a crash still plays up to its last page (see [`repair`]).
+pub struct Writer<W: Write> {
     enc: OpusEncoder,
-    ogg: OggOpusWriter<BufWriter<File>>,
+    ogg: OggOpusWriter<W>,
     pre_skip: u64,
     frame: Vec<f32>,
     buf: Vec<u8>,
@@ -47,24 +52,32 @@ pub struct Writer {
     held: Option<Vec<u8>>,
     /// Samples written by the caller.
     samples: u64,
+    /// The next packet starts a new page (see `flush`).
+    cut: bool,
 }
 
-impl Writer {
+#[cfg(test)]
+impl Writer<std::io::BufWriter<File>> {
     pub fn create(path: &Path) -> Result<Self> {
+        Self::new(std::io::BufWriter::new(File::create(path)?))
+    }
+}
+
+impl<W: Write> Writer<W> {
+    pub fn new(out: W) -> Result<Self> {
         let mut enc = OpusEncoder::new(RATE as i32, 1, Application::Audio)?;
         enc.bitrate_bps = BITRATE;
         let head = OpusHead::for_encoder(&enc, RATE);
         let pre_skip = u64::from(head.pre_skip);
-        let file =
-            File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
         Ok(Self {
             enc,
-            ogg: OggOpusWriter::new(BufWriter::new(file), head)?,
+            ogg: OggOpusWriter::new(out, head)?,
             pre_skip,
             frame: Vec::with_capacity(FRAME),
             buf: vec![0; MAX_PACKET_BYTES],
             held: None,
             samples: 0,
+            cut: false,
         })
     }
 
@@ -80,13 +93,29 @@ impl Writer {
             self.frame.clear();
             if let Some(prev) = self.held.replace(self.buf[..n].to_vec()) {
                 self.ogg.write_packet(&prev)?;
+                if self.cut {
+                    self.cut = false;
+                    self.ogg.set_page_target(PAGE_TARGET);
+                }
             }
         }
         Ok(())
     }
 
-    /// Flushes the encoder and writes the end of the stream.
-    pub fn finish(mut self) -> Result<()> {
+    /// Pushes the pages completed so far to the output, and ends the current
+    /// page with the next packet. (Pages otherwise fill by size, which takes
+    /// ~30 s when the audio is quiet and compresses well.)
+    pub fn flush(&mut self) -> Result<()> {
+        self.ogg.set_page_target(1);
+        self.cut = true;
+        if let Some(w) = self.ogg.get_mut() {
+            w.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the encoder, writes the end of the stream and returns the output.
+    pub fn finish(mut self) -> Result<W> {
         // The encoder runs `pre_skip` samples behind: feed that much silence so
         // the last real samples come out, then pad to a whole frame.
         for _ in 0..self.pre_skip {
@@ -102,12 +131,22 @@ impl Writer {
             self.ogg
                 .write_packet_with_duration(&last, duration as u32)?;
         }
-        let w = self.ogg.finish()?;
-        w.into_inner()
-            .map_err(|e| anyhow!("cannot write file: {}", e.error()))?
-            .sync_all()?;
-        Ok(())
+        Ok(self.ogg.finish()?)
     }
+}
+
+/// Makes a file that was cut off while being written (crash, killed process,
+/// power loss) consistent by dropping the incomplete page at its end, if any.
+/// Returns the audio length that is left.
+pub fn repair(path: &Path) -> Result<Duration> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let (_, end) = last_page(&mut file)?;
+    if end < file.metadata()?.len() {
+        file.set_len(end)?;
+    }
+    file.sync_all()?;
+    drop(file);
+    duration(path).ok_or_else(|| anyhow!("unreadable Opus file"))
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +176,7 @@ pub struct Reader {
 impl Reader {
     pub fn open(path: &Path) -> Result<Self> {
         let mut file = File::open(path)?;
-        let end = final_granule(&mut file)?;
+        let (end, _) = last_page(&mut file)?;
         file.seek(SeekFrom::Start(0))?;
         let ogg = OggOpusReader::new(BufReader::new(file))?;
         let head = ogg.head();
@@ -233,7 +272,7 @@ impl Reader {
 /// Audio length of an `.opus` file, read from its header and last page only.
 pub fn duration(path: &Path) -> Option<Duration> {
     let mut file = File::open(path).ok()?;
-    let end = final_granule(&mut file).ok()?;
+    let (end, _) = last_page(&mut file).ok()?;
     file.seek(SeekFrom::Start(0)).ok()?;
     let pre_skip = OggOpusReader::new(BufReader::new(file))
         .ok()?
@@ -243,8 +282,9 @@ pub fn duration(path: &Path) -> Option<Duration> {
     Some(Duration::from_secs_f64(samples as f64 / RATE as f64))
 }
 
-/// Granule position of the last page: the end of the audio, pre-skip included.
-fn final_granule(file: &mut File) -> Result<u64> {
+/// Granule position of the last complete page (the end of the audio, pre-skip
+/// included) and the byte offset where that page ends.
+fn last_page(file: &mut File) -> Result<(u64, u64)> {
     // An Ogg page is at most 27 + 255 + 255 * 255 bytes.
     const MAX_PAGE: u64 = 27 + 255 + 255 * 255;
     let size = file.metadata()?.len();
@@ -252,11 +292,14 @@ fn final_granule(file: &mut File) -> Result<u64> {
     file.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::with_capacity((size - start) as usize);
     file.read_to_end(&mut buf)?;
-    last_page_granule(&buf).ok_or_else(|| anyhow!("incomplete Opus file (no final page)"))
+    let (granule, end) =
+        last_page_in(&buf).ok_or_else(|| anyhow!("incomplete Opus file (no final page)"))?;
+    Ok((granule, start + end as u64))
 }
 
-/// Finds the last complete Ogg page in `buf` that carries a granule position.
-fn last_page_granule(buf: &[u8]) -> Option<u64> {
+/// Finds the last complete Ogg page in `buf` that carries a granule position;
+/// returns that position and the offset just past the page.
+fn last_page_in(buf: &[u8]) -> Option<(u64, usize)> {
     let mut i = buf.len().checked_sub(27)?;
     loop {
         if &buf[i..i + 4] == b"OggS" && buf[i + 4] == 0 {
@@ -269,7 +312,7 @@ fn last_page_granule(buf: &[u8]) -> Option<u64> {
                 && i + 27 + nseg + body <= buf.len()
                 && granule >= 0
             {
-                return Some(granule as u64);
+                return Some((granule as u64, i + 27 + nseg + body));
             }
         }
         i = i.checked_sub(1)?;
@@ -375,7 +418,59 @@ mod tests {
 
     #[test]
     fn truncated_file_has_no_duration() {
-        assert_eq!(last_page_granule(b"OggS\0junk"), None);
-        assert_eq!(last_page_granule(b""), None);
+        assert_eq!(last_page_in(b"OggS\0junk"), None);
+        assert_eq!(last_page_in(b""), None);
+    }
+
+    #[test]
+    fn flushed_silence_reaches_the_file() {
+        let dir = temp("flush");
+        let path = dir.join("t.opus");
+        // 10 s of silence, flushed every 2 s, never finished (as after a crash).
+        {
+            let mut w = Writer::create(&path).unwrap();
+            for i in 0..RATE as u64 * 10 {
+                w.write(0.0).unwrap();
+                if i % (RATE as u64 * 2) == 0 {
+                    w.flush().unwrap();
+                }
+            }
+            w.flush().unwrap();
+        }
+        let d = duration(&path).unwrap();
+        assert!(d >= Duration::from_secs(7), "{d:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cut_off_file_is_repaired() {
+        let dir = temp("cut");
+        let path = dir.join("t.opus");
+        // Written without `finish` (as after a crash), then cut mid-page.
+        {
+            let mut w = Writer::create(&path).unwrap();
+            for i in 0..RATE as u64 * 10 {
+                w.write(tone(i)).unwrap();
+            }
+            w.flush().unwrap();
+        }
+        let len = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 100)
+            .unwrap();
+        assert!(duration(&path).is_some(), "plays even before repair");
+        let d = repair(&path).unwrap();
+        assert!(
+            d > Duration::from_secs(7) && d < Duration::from_secs(10),
+            "{d:?}"
+        );
+        let mut out = Vec::new();
+        let mut r = Reader::open(&path).unwrap();
+        r.read(usize::MAX, &mut out).unwrap();
+        assert_eq!(out.len() as u64, r.frames());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
