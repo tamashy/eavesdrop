@@ -7,9 +7,22 @@ sound, without integrating with it.
 > Recording laws differ by country/state. Some require consent from **everyone** who is recorded.
 > Check what applies to you before recording other people.
 
+## Install
+
+**macOS and Linux, with [Homebrew](https://brew.sh):**
+
+```sh
+brew install tamashy/tap/eavesdrop
+```
+
+Update with `brew upgrade eavesdrop`. On macOS this needs no `xattr` step and gets no Gatekeeper
+warning. The first time you record, macOS still asks you to allow your terminal app access to the
+Microphone and to Screen & System Audio Recording; that's a privacy permission, see the table
+below.
+
 ## Download
 
-Grab a single self-contained binary from the
+Or grab a single self-contained binary from the
 [latest release](https://github.com/tamashy/eavesdrop/releases/latest). Nothing to install, just
 run it.
 
